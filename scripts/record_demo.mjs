@@ -24,8 +24,16 @@ const ROOT = path.resolve(__dirname, "..");
 const WIDTH = 1280;
 const HEIGHT = 720;
 const FPS = 12;
-const SUBDOMAIN = "demo-pay";
-const TOKEN = "demo-token";
+const LIVE_RELAY = process.env.LIVE_RELAY || "";
+const LIVE_MODE = Boolean(LIVE_RELAY);
+const LIVE_BASE_DOMAIN = process.env.LIVE_BASE_DOMAIN || "tunbay.net";
+const LIVE_ADMIN_URL = (process.env.LIVE_ADMIN_URL || "http://127.0.0.1:9480").replace(/\/$/, "");
+const LIVE_CA_CERT = process.env.LIVE_CA_CERT || "/etc/ssl/cert.pem";
+const SUBDOMAIN = process.env.DEMO_SUBDOMAIN || (LIVE_MODE ? "demo" : "demo-pay");
+const TOKEN = LIVE_MODE
+  ? process.env.TUNBAY_REQUIRED_TOKEN || ""
+  : process.env.TUNBAY_REQUIRED_TOKEN || "demo-token";
+const ADMIN_TOKEN = process.env.TUNBAY_ADMIN_TOKEN || "";
 
 // Isolated ports so we never collide with the user's running Compose stack
 const INGRESS_PORT = 28443;
@@ -42,7 +50,7 @@ const CHROME_BIN =
   process.env.CHROME_BIN ||
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
-const EDGE_BIN = process.env.EDGE_BIN || pickBinary("tunbay-edge");
+const EDGE_BIN = LIVE_MODE ? "" : process.env.EDGE_BIN || pickBinary("tunbay-edge");
 const CLI_BIN = process.env.CLI_BIN || pickBinary("tunbay");
 
 const FAKE_STRIPE_PAYLOAD = JSON.stringify({
@@ -447,7 +455,7 @@ function buildStageHtml() {
 <div class="stage">
   <header class="caption-bar">
     <div class="brand">
-      <div class="logo">P</div>
+      <div class="logo">T</div>
       <span>Tunbay</span>
     </div>
     <div class="caption-center">
@@ -574,21 +582,27 @@ function buildStageHtml() {
 function sendWebhook(pathSuffix, payload, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const body = Buffer.from(payload, "utf8");
+    const host = LIVE_MODE ? `${SUBDOMAIN}.${LIVE_BASE_DOMAIN}` : "127.0.0.1";
+    const port = LIVE_MODE ? 443 : INGRESS_PORT;
+    const reqHeaders = {
+      Host: LIVE_MODE ? host : `${SUBDOMAIN}.localtest.me:${INGRESS_PORT}`,
+      "Content-Type": "application/json",
+      "Content-Length": body.length,
+      ...extraHeaders,
+    };
+    const opts = {
+      host,
+      port,
+      path: pathSuffix,
+      method: "POST",
+      servername: LIVE_MODE ? host : `${SUBDOMAIN}.localtest.me`,
+      headers: reqHeaders,
+    };
+    if (!LIVE_MODE) {
+      opts.ca = fs.readFileSync(CA_FILE);
+    }
     const req = https.request(
-      {
-        host: "127.0.0.1",
-        port: INGRESS_PORT,
-        path: pathSuffix,
-        method: "POST",
-        servername: `${SUBDOMAIN}.localtest.me`,
-        ca: fs.readFileSync(CA_FILE),
-        headers: {
-          Host: `${SUBDOMAIN}.localtest.me:${INGRESS_PORT}`,
-          "Content-Type": "application/json",
-          "Content-Length": body.length,
-          ...extraHeaders,
-        },
-      },
+      opts,
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
@@ -608,7 +622,11 @@ function sendWebhook(pathSuffix, payload, extraHeaders = {}) {
 }
 
 async function runMcpDemo(adminUrl) {
-  const mcp = spawn(CLI_BIN, ["mcp", "--admin-url", adminUrl], {
+  const mcpArgs = ["mcp", "--admin-url", adminUrl];
+  if (ADMIN_TOKEN) {
+    mcpArgs.push("--admin-token", ADMIN_TOKEN);
+  }
+  const mcp = spawn(CLI_BIN, mcpArgs, {
     stdio: ["pipe", "pipe", "pipe"],
   });
   let buf = "";
@@ -746,7 +764,14 @@ async function main() {
   if (!fs.existsSync(CHROME_BIN)) {
     throw new Error(`Chrome not found at ${CHROME_BIN}`);
   }
-  if (!fs.existsSync(CERT_FILE) || !fs.existsSync(KEY_FILE) || !fs.existsSync(CA_FILE)) {
+  if (LIVE_MODE) {
+    if (!TOKEN) {
+      throw new Error("LIVE_RELAY is set but TUNBAY_REQUIRED_TOKEN is missing.");
+    }
+    if (!ADMIN_TOKEN) {
+      throw new Error("LIVE_RELAY is set but TUNBAY_ADMIN_TOKEN is missing.");
+    }
+  } else if (!fs.existsSync(CERT_FILE) || !fs.existsSync(KEY_FILE) || !fs.existsSync(CA_FILE)) {
     throw new Error("TLS certs missing in ./certs — run ./scripts/setup-certs.sh first.");
   }
 
@@ -792,6 +817,9 @@ async function main() {
   await new Promise((r) => receiverServer.listen(RECEIVER_PORT, "127.0.0.1", r));
 
   // 2. Same-origin stage HTML server proxying /inspect and /api/* to real tunbay-edge
+  const adminTarget = new URL(LIVE_MODE ? LIVE_ADMIN_URL : `http://127.0.0.1:${ADMIN_PORT}`);
+  const adminBaseUrl = `${adminTarget.protocol}//${adminTarget.host}`;
+  const adminTransport = adminTarget.protocol === "https:" ? https : http;
   const stageHtml = buildStageHtml();
   stageServer = http.createServer((req, res) => {
     const reqUrl = req.url || "/";
@@ -800,46 +828,91 @@ async function main() {
       res.end(stageHtml);
       return;
     }
-    const proxyReq = http.request(
+    const proxyHeaders = { ...req.headers, host: adminTarget.host };
+    delete proxyHeaders["connection"];
+    delete proxyHeaders["keep-alive"];
+    if (ADMIN_TOKEN) {
+      proxyHeaders.authorization = `Bearer ${ADMIN_TOKEN}`;
+    }
+    const isInspectHtml = reqUrl === "/inspect" || reqUrl.startsWith("/inspect?");
+    if (isInspectHtml) {
+      delete proxyHeaders["accept-encoding"];
+    }
+    const proxyReq = adminTransport.request(
       {
-        host: "127.0.0.1",
-        port: ADMIN_PORT,
+        host: adminTarget.hostname,
+        port: adminTarget.port || (adminTarget.protocol === "https:" ? 443 : 80),
         path: reqUrl,
         method: req.method,
-        headers: { ...req.headers, host: `127.0.0.1:${ADMIN_PORT}` },
+        headers: proxyHeaders,
       },
       (proxyRes) => {
-        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        if (isInspectHtml) {
+          const chunks = [];
+          proxyRes.on("data", (c) => chunks.push(c));
+          proxyRes.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const patched = Buffer.from(
+              raw.replace('<div class="logo">P</div>', '<div class="logo">T</div>'),
+              "utf8"
+            );
+            if ((proxyRes.statusCode || 500) >= 400 || !raw.includes("connPill")) {
+              console.error(
+                `[record_demo] /inspect unexpected response: status=${proxyRes.statusCode} len=${patched.length} preview=${JSON.stringify(raw.slice(0, 200))}`
+              );
+            }
+            res.writeHead(proxyRes.statusCode || 502, {
+              "Content-Type": proxyRes.headers["content-type"] || "text/html; charset=utf-8",
+              "Content-Length": String(patched.length),
+              "Cache-Control": "no-store",
+            });
+            res.end(patched);
+          });
+          return;
+        }
+        const outHeaders = { ...proxyRes.headers };
+        delete outHeaders["connection"];
+        delete outHeaders["keep-alive"];
+        res.writeHead(proxyRes.statusCode || 502, outHeaders);
         proxyRes.pipe(res);
       }
     );
     proxyReq.on("error", (err) => {
-      res.writeHead(502, { "Content-Type": "text/plain" });
+      console.error(`[record_demo] proxy error for ${req.method} ${reqUrl}: ${err.message}`);
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+      }
       res.end(`proxy error: ${err.message}`);
     });
-    req.pipe(proxyReq);
+    if (req.method === "GET" || req.method === "HEAD") {
+      proxyReq.end();
+    } else {
+      req.pipe(proxyReq);
+    }
   });
   await new Promise((r) => stageServer.listen(STAGE_PORT, "127.0.0.1", r));
 
-  // 3. Real tunbay-edge server with fresh temp SQLite DB
-  const edge = spawn(
-    EDGE_BIN,
-    [
-      "--ingress-addr", `127.0.0.1:${INGRESS_PORT}`,
-      "--tunnel-addr", `127.0.0.1:${TUNNEL_PORT}`,
-      "--admin-addr", `127.0.0.1:${ADMIN_PORT}`,
-      "--base-domain", "localtest.me",
-      "--public-port", String(INGRESS_PORT),
-      "--db-path", path.join(tmpDir, "demo.db"),
-      "--tls-cert", CERT_FILE,
-      "--tls-key", KEY_FILE,
-      "--heartbeat-interval-secs", "2",
-      "--heartbeat-timeout-secs", "6",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] }
-  );
-  children.push(edge);
-  await waitForHttp(`http://127.0.0.1:${ADMIN_PORT}/healthz`);
+  // 3. Real tunbay-edge server (local mode) or verify live SSH-forwarded admin API
+  if (!LIVE_MODE) {
+    const edge = spawn(
+      EDGE_BIN,
+      [
+        "--ingress-addr", `127.0.0.1:${INGRESS_PORT}`,
+        "--tunnel-addr", `127.0.0.1:${TUNNEL_PORT}`,
+        "--admin-addr", `127.0.0.1:${ADMIN_PORT}`,
+        "--base-domain", "localtest.me",
+        "--public-port", String(INGRESS_PORT),
+        "--db-path", path.join(tmpDir, "demo.db"),
+        "--tls-cert", CERT_FILE,
+        "--tls-key", KEY_FILE,
+        "--heartbeat-interval-secs", "2",
+        "--heartbeat-timeout-secs", "6",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] }
+    );
+    children.push(edge);
+  }
+  await waitForHttp(`${adminBaseUrl}/healthz`);
 
   // 4. Launch headless Chrome with CDP
   const chrome = spawn(
@@ -880,7 +953,7 @@ async function main() {
 
   // Wait for stage + same-origin Inspect UI iframe to fully mount & assert DOM ready
   let iframeReady = false;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 100; i++) {
     iframeReady = await cdp.eval(
       `Boolean(document.getElementById('inspectFrame')?.contentDocument?.getElementById('connPill'))`
     );
@@ -888,13 +961,35 @@ async function main() {
     await sleep(200);
   }
   if (!iframeReady) {
-    throw new Error("Inspect UI iframe failed to mount #connPill — aborting blank recording!");
+    const diag = await cdp
+      .eval(`(() => {
+        const f = document.getElementById('inspectFrame');
+        const doc = f && f.contentDocument;
+        return JSON.stringify({
+          stageUrl: location.href,
+          hasFrame: Boolean(f),
+          frameSrc: f && f.getAttribute('src'),
+          frameHref: doc && doc.location && doc.location.href,
+          readyState: doc && doc.readyState,
+          title: doc && doc.title,
+          bodyPreview: doc && doc.body && doc.body.innerText.slice(0, 300),
+        });
+      })()`)
+      .catch((e) => `eval_err:${e.message}`);
+    throw new Error(
+      `Inspect UI iframe failed to mount #connPill — diag=${diag}`
+    );
   }
-  // Force English + tighten compact iframe layout so header stays single-line and JSON body is fully visible
+  // Force English + filter to demo subdomain + tighten compact iframe layout
   await cdp.eval(`(() => {
     const doc = document.getElementById('inspectFrame').contentDocument;
     const sel = doc.getElementById('langSelect');
     if (sel) { sel.value = 'en'; sel.dispatchEvent(new Event('change')); }
+    const subInput = doc.getElementById('subFilter');
+    if (subInput) {
+      subInput.value = ${JSON.stringify(SUBDOMAIN)};
+      subInput.dispatchEvent(new Event('input'));
+    }
     const style = doc.createElement('style');
     style.textContent = \`
       .topbar { padding: 8px 12px; gap: 8px; flex-wrap: nowrap; }
@@ -940,20 +1035,19 @@ async function main() {
   }
 
   function startCli() {
-    const cli = spawn(
-      CLI_BIN,
-      [
-        "connect",
-        "--relay", `127.0.0.1:${TUNNEL_PORT}`,
-        "--server-name", "relay.localtest.me",
-        "--subdomain", SUBDOMAIN,
-        "--token", TOKEN,
-        "--target", `http://127.0.0.1:${RECEIVER_PORT}`,
-        "--ca-cert", CA_FILE,
-        "--heartbeat-secs", "2",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] }
-    );
+    const cliArgs = [
+      "connect",
+      "--relay", LIVE_MODE ? LIVE_RELAY : `127.0.0.1:${TUNNEL_PORT}`,
+      "--subdomain", SUBDOMAIN,
+      "--token", TOKEN,
+      "--target", `http://127.0.0.1:${RECEIVER_PORT}`,
+      "--ca-cert", LIVE_MODE ? LIVE_CA_CERT : CA_FILE,
+      "--heartbeat-secs", "2",
+    ];
+    if (!LIVE_MODE) {
+      cliArgs.push("--server-name", "relay.localtest.me");
+    }
+    const cli = spawn(CLI_BIN, cliArgs, { stdio: ["ignore", "pipe", "pipe"] });
     children.push(cli);
     const outQueue = [];
     const onData = (chunk) => {
@@ -992,10 +1086,10 @@ async function main() {
   await typeCmd(startCmd, 5);
 
   const cli1 = startCli();
-  await sleep(650);
+  await sleep(LIVE_MODE ? 1500 : 650);
   await flushQueue(cli1);
   await cdp.eval(`window.__demo.refreshIframe()`);
-  await sleep(350);
+  await sleep(LIVE_MODE ? 600 : 350);
   await cdp.eval(
     `window.__demo.addLine('<span class="ok">✓</span> Fixed HTTPS URL ready · no warning interstitial')`
   );
@@ -1013,7 +1107,7 @@ async function main() {
   const liveResp = await sendWebhook("/webhooks/stripe", FAKE_STRIPE_PAYLOAD, {
     "Stripe-Signature": "t=1735200000,v1=demo_fake_sig_000",
   });
-  await sleep(300);
+  await sleep(LIVE_MODE ? 800 : 300);
   await flushQueue(cli1);
   await cdp.eval(
     `window.__demo.addLine('<span class="dim">← HTTP</span> <span class="err">${liveResp.status}</span> <span class="dim">x-tunbay-seq: 1 · passthrough</span>')`
@@ -1036,7 +1130,7 @@ async function main() {
     `window.__demo.addLine('<span class="warn">^C</span> <span class="dim">CLI stopped (laptop closed / network drop)</span>')`
   );
   cli1.proc.kill("SIGKILL");
-  await sleep(650);
+  await sleep(LIVE_MODE ? 1500 : 650);
   await cdp.eval(`window.__demo.refreshIframe()`);
   await holdFrames(14, null);
 
@@ -1050,7 +1144,7 @@ async function main() {
   await cdp.eval(
     `window.__demo.addLine('<span class="tag-buf">BUFFERED</span> seq=2 <span class="dim">HTTP</span> <span class="warn">${offResp.status} Accepted</span> <span class="dim">(saved in SQLite)</span>')`
   );
-  await sleep(450);
+  await sleep(LIVE_MODE ? 900 : 450);
   await cdp.eval(`window.__demo.refreshIframe()`);
   await holdFrames(28, null);
 
@@ -1065,7 +1159,7 @@ async function main() {
   await typeCmd(startCmd, 6);
 
   const cli2 = startCli();
-  await sleep(800);
+  await sleep(LIVE_MODE ? 1800 : 800);
   await flushQueue(cli2);
   await cdp.eval(`window.__demo.refreshIframe()`);
   await holdFrames(16, cli2);
@@ -1084,7 +1178,7 @@ async function main() {
   if (!foundReplay) throw new Error("Failed to locate #replayOneBtn inside Inspect UI");
   await holdFrames(6, cli2);
   await cdp.eval(`window.__demo.clickIframeEl('#replayOneBtn')`);
-  await sleep(600);
+  await sleep(LIVE_MODE ? 1200 : 600);
   await cdp.eval(`window.__demo.hideRing()`);
   await flushQueue(cli2);
   await cdp.eval(`window.__demo.refreshIframe()`);
@@ -1101,7 +1195,7 @@ async function main() {
   const mcpCmd = `tunbay mcp --admin-url http://127.0.0.1:9480`;
   await typeCmd(mcpCmd, 6);
 
-  const mcpRes = await runMcpDemo(`http://127.0.0.1:${ADMIN_PORT}`);
+  const mcpRes = await runMcpDemo(adminBaseUrl);
   const sigHeader = mcpRes.detail.headers.find(
     ([k]) => k.toLowerCase() === "stripe-signature"
   );
