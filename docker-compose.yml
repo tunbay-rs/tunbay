@@ -4,6 +4,9 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: tunbay-edge
+    # Local dev compose mounts host ./certs (private key may be 0600).
+    user: "0:0"
+    entrypoint: ["tunbay-edge"]
     command:
       - --ingress-addr
       - 0.0.0.0:8443

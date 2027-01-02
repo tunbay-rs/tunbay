@@ -1,11 +1,18 @@
-# Multi-stage build for tunbay-edge and tunbay
+# Multi-stage build for tunbay (stdio MCP server + CLI) and tunbay-edge.
 #
-# Defaults use USTC mirrors for fast builds in mainland China.
-# To build with official upstream sources (e.g. overseas VPS/CI):
-#   docker build --build-arg DEBIAN_MIRROR= --build-arg CARGO_MIRROR_INDEX= .
+# Defaults use official upstream Debian and crates.io sources for CI/Glama/overseas builds.
+# To accelerate builds in mainland China using USTC mirrors:
+#   docker build \
+#     --build-arg DEBIAN_MIRROR=mirrors.ustc.edu.cn \
+#     --build-arg CARGO_MIRROR_INDEX=sparse+https://mirrors.ustc.edu.cn/crates.io-index/ .
+#
+# Default entrypoint starts the stdio MCP server (`tunbay mcp`), so `docker run -i --rm <image>`
+# works directly with MCP clients and Glama automated inspection.
+# To run the edge relay server from the same image, override entrypoint:
+#   docker run --entrypoint tunbay-edge <image> [OPTIONS]
 
-ARG DEBIAN_MIRROR=mirrors.ustc.edu.cn
-ARG CARGO_MIRROR_INDEX=sparse+https://mirrors.ustc.edu.cn/crates.io-index/
+ARG DEBIAN_MIRROR=
+ARG CARGO_MIRROR_INDEX=
 
 FROM rust:bookworm AS builder
 
@@ -83,4 +90,13 @@ RUN if [ -n "$DEBIAN_MIRROR" ]; then \
 COPY --from=builder /out/tunbay-edge /usr/local/bin/tunbay-edge
 COPY --from=builder /out/tunbay /usr/local/bin/tunbay
 
-ENTRYPOINT ["tunbay-edge"]
+RUN groupadd --system tunbay \
+    && useradd --system --gid tunbay --home-dir /home/tunbay --create-home --shell /usr/sbin/nologin tunbay \
+    && mkdir -p /data \
+    && chown tunbay:tunbay /data
+
+USER tunbay
+WORKDIR /home/tunbay
+
+ENTRYPOINT ["tunbay"]
+CMD ["mcp"]
